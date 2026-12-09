@@ -109,6 +109,7 @@ DEFAULTS = {
     "shard_count": 0,                 # 独立长连接分片数（0=与 page_concurrency 相同）
     "http2": True,                    # 尝试 HTTP/2 多路复用（服务端不支持自动回落）
     "warm_stages": [60, 30, 10, 2],   # 多档预热：建连接后各档自检/补连接/重校时
+    "staged_fire": True,              # 预装发射：最后预热档完成弹药装填+线程驻留，T-0 只做 event.set()
     "fire_channel": "page",            # 发射通道：page=仅页面直连(默认) / token=仅Token / both=双通道
     "token_chunk": 400,                # Token 通道单次导入 ID 数（≤400）
     "pre_warm_seconds": 60,            # 到点前预热提前量
@@ -193,12 +194,16 @@ def target_timestamp(time_str):
     d = d.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
     return int(d.timestamp() * 1000) + round(float(s) * 1000)  # 秒支持小数，如 11:44:59.5
 
-def next_target(cfg):
+def next_target(cfg, grace_ms=0):
     now = server_now_ms()
     tss = sorted(target_timestamp(t) for t in cfg["target_times"])
     for ts in tss:
         if ts > now:
             return ts
+    # 宽限期：刚过点的窗口仍算当前目标。防止预热档工作（校准 1.2s 等）
+    # 恰好跨过 T-0 时，next_target 直接跳到明天导致当天窗口整窗丢失。
+    if grace_ms and tss and 0 <= now - tss[-1] < grace_ms:
+        return tss[-1]
     return tss[0] + 24 * 3600 * 1000
 
 # ---------------- Token 通道（open-agent，纯 HTTP） ----------------
@@ -498,13 +503,6 @@ def load_pool_ids():
         return []
 
 
-def save_pool_ids(ids):
-    """弹药落盘 session/pool.json（与 --pool 同格式）"""
-    SESSION_DIR.mkdir(parents=True, exist_ok=True)
-    with open(SESSION_DIR / "pool.json", "w", encoding="utf-8") as f:
-        json.dump({"ids": ids, "updated": now_str()}, f, ensure_ascii=False, indent=2)
-
-
 def excel_names_to_pool(excel_path, cfg):
     """读取客户名单 Excel，用 Token 通道把客户名转成客户ID，存 session/pool.json
 
@@ -574,7 +572,7 @@ def excel_names_to_pool(excel_path, cfg):
 
     ids = [i for i, _ in hits]
     if ids:
-        save_pool_ids(ids)
+        save_pool_ids(ids, priority=ids)  # Excel 名单是点名目标，标记为优先（发射时前置）
         log(f"弹药已保存 session/pool.json，共 {len(ids)} 个客户ID（未命中 {len(missed)} 个）", "SUCCESS")
         if missed:
             log("未命中名单: " + "、".join(missed[:10]) + ("…" if len(missed) > 10 else ""), "WARN")
@@ -642,8 +640,31 @@ def page_query_result(client, cfg, xsrf, ids, lock_key, req_time):
         return sum(1 for it in lst if it.get("lockResult"))
     return 0
 
+def try_lock_chunk(client, cfg, xsrf, ids_chunk, referer):
+    """单块锁定（含重试与"处理中"二次查询）。发射路径共用的原子单元。
+
+    返回 {"ok", "success", "submitted", "processing"} 或 {"ok":False, "error":...}
+    """
+    for attempt in range(cfg["page_retry"] + 1):
+        r = page_lock_batch(client, cfg, xsrf, ids_chunk, referer)
+        if r.get("ok"):
+            if r.get("processing"):
+                got = page_query_result(client, cfg, xsrf, r["ids"], r["lockKey"], r["reqTime"])
+                if cfg["burst"]:
+                    time.sleep(0.2)
+                    got = max(got, page_query_result(client, cfg, xsrf, r["ids"], r["lockKey"], r["reqTime"]))
+                return {"ok": True, "success": got, "submitted": len(ids_chunk),
+                        "processing": {"ids": r["ids"], "lockKey": r["lockKey"],
+                                       "reqTime": r["reqTime"], "got": got}}
+            return {"ok": True, "success": r.get("success", 0), "submitted": len(ids_chunk)}
+        if not r.get("retryable") or attempt >= cfg["page_retry"]:
+            return {"ok": False, "error": r.get("error", "未知错误")}
+        delay = 0 if cfg["burst"] else (0.05 + random.random() * 0.05)
+        if delay:
+            time.sleep(delay)
+
 def fire_page_channel(shards, cfg, xsrf, ids, referer):
-    """页面通道爆发：多连接分片 + 分块并发 + 重试。
+    """页面通道爆发：多连接分片 + 分块并发 + 重试（常规路径，未预装时的兜底）。
 
     shards: [{"client":..,"alive":True}, ...]（多连接分片）；也兼容传单个 client。
     返回 {success, submitted, errors, processing, first_ms, total_ms}
@@ -659,62 +680,40 @@ def fire_page_channel(shards, cfg, xsrf, ids, referer):
     conc = max(1, min(cfg["page_concurrency"], len(shards)))
     log(f"[页面通道] {len(ids)} 个目标，分 {len(chunks)} 块，并发 {conc}（连接 {len(shards)} 条），重试 {cfg['page_retry']}")
     success = submitted = errors = 0
-    sem = threading.Semaphore(conc)
     cnt_lock = threading.Lock()
-    results = [None] * len(chunks)
     processing_chunks = []  # 异步处理中的块，供发射后二次复核
-    shard_q = queue.Queue()
-    for s in shards:
-        shard_q.put(s)
-    lat = [None] * len(chunks)
+    chunk_q = queue.Queue()
+    for c in chunks:
+        chunk_q.put(c)
+    lat = []
     t_start = time.time()
 
-    def work(ci, ids_chunk):
+    def work(shard):
         nonlocal success, submitted, errors
-        shard = shard_q.get()
         client = shard["client"]
-        with sem:
+        while True:
             try:
-                for attempt in range(cfg["page_retry"] + 1):
-                    r = page_lock_batch(client, cfg, xsrf, ids_chunk, referer)
-                    if r.get("ok"):
-                        if r.get("processing"):
-                            got = page_query_result(client, cfg, xsrf, r["ids"], r["lockKey"], r["reqTime"])
-                            if cfg["burst"]:
-                                time.sleep(0.2)
-                                got = max(got, page_query_result(client, cfg, xsrf, r["ids"], r["lockKey"], r["reqTime"]))
-                            with cnt_lock:
-                                success += got
-                                submitted += len(ids_chunk)
-                                processing_chunks.append({"ids": r["ids"], "lockKey": r["lockKey"],
-                                                          "reqTime": r["reqTime"], "got": got})
-                        else:
-                            with cnt_lock:
-                                success += r.get("success", 0)
-                                submitted += len(ids_chunk)
-                        results[ci] = r
-                        lat[ci] = (time.time() - t_start) * 1000
-                        return
-                    err = r.get("error", "未知错误")
-                    if not r.get("retryable") or attempt >= cfg["page_retry"]:
-                        with cnt_lock:
-                            errors += 1
-                        log(f"[页面通道] 块#{ci + 1} 失败: {err}", "WARN")
-                        results[ci] = {"error": err}
-                        lat[ci] = (time.time() - t_start) * 1000
-                        return
-                    delay = 0 if cfg["burst"] else (0.05 + random.random() * 0.05)
-                    if delay:
-                        time.sleep(delay)
-            finally:
-                shard_q.put(shard)  # 归还分片，块数多于连接数时不会互相等待
+                ids_chunk = chunk_q.get_nowait()
+            except queue.Empty:
+                return
+            out = try_lock_chunk(client, cfg, xsrf, ids_chunk, referer)
+            with cnt_lock:
+                if out["ok"]:
+                    success += out.get("success", 0)
+                    submitted += out.get("submitted", 0)
+                    if out.get("processing"):
+                        processing_chunks.append(out["processing"])
+                else:
+                    errors += 1
+                    log(f"[页面通道] 块失败: {out.get('error')}", "WARN")
+                lat.append((time.time() - t_start) * 1000)
 
-    threads = [threading.Thread(target=work, args=(i, c)) for i, c in enumerate(chunks)]
+    threads = [threading.Thread(target=work, args=(s,)) for s in shards[:conc]]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    done = [x for x in lat if x is not None]
+    done = lat
     return {"success": success, "submitted": submitted, "errors": errors, "processing": processing_chunks,
             "first_ms": round(min(done), 1) if done else 0, "total_ms": round((time.time() - t_start) * 1000, 1)}
 
@@ -821,6 +820,119 @@ def verify_page_channel(client, cfg, xsrf, processing_chunks):
             pc["got"] = got
     return extra
 
+# ---------------- 预装发射（v3.0） ----------------
+def save_pool_ids(ids, priority=None):
+    """弹药落盘 session/pool.json。
+
+    priority: 优先目标 ID（--ids / --excel 指定的名单）。发射时优先目标排在最前，
+    竞争激烈的整点释放里，最想要的客户随第一波请求出去。
+    """
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    d = {"ids": uniq(ids), "priority_ids": uniq(priority) if priority else [], "updated": now_str()}
+    with open(SESSION_DIR / "pool.json", "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=2)
+
+def load_pool_detail():
+    """读弹药明细 {"ids", "priority_ids"}（向后兼容旧格式：无 priority_ids 字段时为空）"""
+    p = SESSION_DIR / "pool.json"
+    out = {"ids": [], "priority_ids": []}
+    if not p.exists():
+        return out
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        out["ids"] = uniq(d.get("ids", []))
+        out["priority_ids"] = uniq(d.get("priority_ids", []))
+    except Exception:
+        pass
+    return out
+
+def build_fire_plan(ids, cfg, priority=None):
+    """发射计划：优先目标前置 → 按块大小切分。返回 {"chunks": [[id,...],...], "count": n}"""
+    ids = uniq(ids)
+    if priority:
+        prio = set(str(x) for x in priority)
+        head = [i for i in ids if i in prio]
+        if head and len(head) < len(ids):
+            log(f"[发射计划] 优先目标 {len(head)} 个前置（总 {len(ids)}）")
+            ids = head + [i for i in ids if i not in prio]
+    return {"chunks": chunk(ids, cfg["page_chunk"]), "count": len(ids)}
+
+class StagedFire:
+    """预装发射：把"读弹药→优先级排序→分块→线程创建"全部提前到预热阶段完成。
+
+    发射时刻（T-0）的关键路径只剩 event.set()：驻留线程被唤醒后直接在
+    已预热的长连接上发第一波请求，无磁盘 IO、无 JSON 解析、无线程创建。
+    块队列动态分配（谁先打完谁取下一块），保持与常规路径相同的负载均衡。
+    """
+
+    def __init__(self, cfg, page, ids, priority=None):
+        self.cfg = cfg
+        self.page = page
+        self.ids = uniq(ids)
+        self.xsrf = page["xsrf"]
+        self.referer = cfg["crm_base"] + "/"
+        if priority is None:
+            priority = load_pool_detail()["priority_ids"]
+        self.plan = build_fire_plan(self.ids, cfg, priority)
+        self.event = threading.Event()
+        self.cnt_lock = threading.Lock()
+        self.success = self.submitted = self.errors = 0
+        self.processing = []
+        self.lat = []
+        self.wake_lat = []
+        self.t_fire = None
+        self.threads = []
+        self._spawn()
+
+    def _spawn(self):
+        shards = [s for s in self.page["shards"] if s.get("alive", True)] or self.page["shards"]
+        n = max(1, min(self.cfg["page_concurrency"], len(shards), len(self.plan["chunks"])))
+        self.chunk_q = queue.Queue()
+        for c in self.plan["chunks"]:
+            self.chunk_q.put(c)
+        for i in range(n):
+            t = threading.Thread(target=self._worker, args=(shards[i],), daemon=True)
+            self.threads.append(t)
+        for t in self.threads:
+            t.start()
+        log(f"[预装] {self.plan['count']} 个目标 / {len(self.plan['chunks'])} 块，"
+            f"{len(self.threads)} 线程驻留等待发射信号")
+
+    def _worker(self, shard):
+        self.event.wait()
+        with self.cnt_lock:
+            self.wake_lat.append((time.time() - self.t_fire) * 1000)
+        client = shard["client"]
+        while True:
+            try:
+                ids_chunk = self.chunk_q.get_nowait()
+            except queue.Empty:
+                return
+            out = try_lock_chunk(client, self.cfg, self.xsrf, ids_chunk, self.referer)
+            with self.cnt_lock:
+                if out["ok"]:
+                    self.success += out.get("success", 0)
+                    self.submitted += out.get("submitted", 0)
+                    if out.get("processing"):
+                        self.processing.append(out["processing"])
+                else:
+                    self.errors += 1
+                    log(f"[页面通道] 块失败: {out.get('error')}", "WARN")
+                self.lat.append((time.time() - self.t_fire) * 1000)
+
+    def fire(self):
+        """发射：唤醒全部驻留线程并等待完成。返回与 fire_page_channel 同构的结果。"""
+        self.t_fire = time.time()
+        self.event.set()
+        for t in self.threads:
+            t.join()
+        return {"success": self.success, "submitted": self.submitted, "errors": self.errors,
+                "processing": self.processing,
+                "first_ms": round(min(self.lat), 1) if self.lat else 0,
+                "total_ms": round(max(self.lat), 1) if self.lat else 0,
+                "release_ms": round(max(self.wake_lat), 2) if self.wake_lat else 0}
+
 # ---------------- 通知（企业微信 Webhook） ----------------
 def notify_hit(cfg, grabbed, source=""):
     if not grabbed:
@@ -848,13 +960,13 @@ def wecom_send(webhook, text):
         log(f"企业微信推送失败: {e}", "WARN")
 
 # ---------------- 抢单编排 ----------------
-def run_once(cfg, ids, dry_run=False, window_key="manual", source="手动", warm=None):
+def run_once(cfg, ids, dry_run=False, window_key="manual", source="手动", warm=None, staged=None):
     """按 fire_channel 分发：page=页面直连（默认）/ token|both=旧双通道逻辑"""
     if cfg.get("fire_channel", "page") == "page":
-        return run_once_page(cfg, ids, dry_run, window_key, source, warm)
+        return run_once_page(cfg, ids, dry_run, window_key, source, warm, staged)
     return run_once_legacy(cfg, ids, dry_run, window_key, source)
 
-def run_once_page(cfg, ids, dry_run=False, window_key="manual", source="手动", warm=None):
+def run_once_page(cfg, ids, dry_run=False, window_key="manual", source="手动", warm=None, staged=None):
     """页面通道直连发射：cookie+XSRF 直打 crm4api lock-with-control，全程不走 Token。
 
     与旧流程的区别：
@@ -864,6 +976,7 @@ def run_once_page(cfg, ids, dry_run=False, window_key="manual", source="手动",
       - 复核按服务端逐客户判定（resultList / get-lock-result），
         不再用"无归属数量变化"推算，避免把别人抢走的算成自己命中。
       - 连接在预热窗口已建好（warm），到点零握手直接发。
+      - staged（预装）：弹药/分块/线程已提前就绪，T-0 只做 event.set()。
     """
     ids = uniq(ids)
     log(f"===== 开始抢单（{source} / 页面直连）目标 {len(ids)} 个 =====")
@@ -884,20 +997,28 @@ def run_once_page(cfg, ids, dry_run=False, window_key="manual", source="手动",
             pass
         return summary
 
-    page = warm or prepare_page_channel(cfg)
-    if not page:
-        return None
-
-    t_fire = time.time()
-    page_result = fire_page_channel(page["shards"], cfg, page["xsrf"], ids, cfg["crm_base"] + "/")
-    log(f"[页面直连] 提交 {page_result['submitted']}，成功 {page_result['success']}，"
-        f"失败块 {page_result['errors']}，处理中 {len(page_result['processing'])} 块"
-        f"（首发响应 {page_result.get('first_ms', 0)}ms，全部完成 {page_result.get('total_ms', 0)}ms）")
+    if staged is not None:
+        # 预装发射：弹药与线程已就绪，唤醒即发
+        page_result = staged.fire()
+        page = staged.page
+        log(f"[页面直连·预装] 提交 {page_result['submitted']}，成功 {page_result['success']}，"
+            f"失败块 {page_result['errors']}，处理中 {len(page_result['processing'])} 块"
+            f"（线程唤醒 {page_result.get('release_ms', 0)}ms，首发响应 {page_result.get('first_ms', 0)}ms，"
+            f"全部完成 {page_result.get('total_ms', 0)}ms）")
+    else:
+        page = warm or prepare_page_channel(cfg)
+        if not page:
+            return None
+        page_result = fire_page_channel(page["shards"], cfg, page["xsrf"], ids, cfg["crm_base"] + "/")
+        log(f"[页面直连] 提交 {page_result['submitted']}，成功 {page_result['success']}，"
+            f"失败块 {page_result['errors']}，处理中 {len(page_result['processing'])} 块"
+            f"（首发响应 {page_result.get('first_ms', 0)}ms，全部完成 {page_result.get('total_ms', 0)}ms）")
 
     confirmed = page_result["success"]
     if page_result["processing"]:
         time.sleep(cfg["verify_wait_seconds"])
-        extra = verify_page_channel(page["client"], cfg, page["xsrf"], page_result["processing"])
+        # 复核用 0 号分片的连接（发射已完成，该连接空闲）
+        extra = verify_page_channel(page["shards"][0]["client"], cfg, page["xsrf"], page_result["processing"])
         if extra:
             confirmed += extra
             log(f"🎯 命中复核：处理中块二次确认 +{extra}，累计确认 {confirmed}", "HIT")
@@ -1043,11 +1164,12 @@ def daemon_loop(cfg, dry_run=False):
             except RuntimeError as e:
                 log(f"[Token通道] {e}", "ERROR")
     fired = {}
-    warm_state = {}   # 窗口 -> 预热好的页面通道 {"shards","xsrf",...}
-    stages_done = {}  # 窗口 -> 已完成的预热档位
+    warm_state = {}    # 窗口 -> 预热好的页面通道 {"shards","xsrf",...}
+    staged_state = {}  # 窗口 -> 预装好的发射（弹药+分块+驻留线程）
+    stages_done = {}   # 窗口 -> 已完成的预热档位
     while True:
         try:
-            nt = next_target(cfg)
+            nt = next_target(cfg, grace_ms=10000)
             remain = nt - server_now_ms()
             key = str(nt)
             if remain <= 0:
@@ -1055,9 +1177,18 @@ def daemon_loop(cfg, dry_run=False):
                 if key not in fired:
                     fired[key] = True
                     log(f"⏰ 到点发射（偏差 {-remain}ms）")
-                    ids = load_pool_ids()
+                    staged = staged_state.pop(key, None)
+                    ids = staged.ids if staged else load_pool_ids()
                     run_once(cfg, ids, dry_run=dry_run, window_key=key, source="后台值守",
-                             warm=warm_state.pop(key, None))
+                             warm=warm_state.pop(key, None), staged=staged)
+                    # 清理过期窗口状态，避免长期挂机内存增长
+                    cutoff = nt - 24 * 3600 * 1000
+                    for k in list(warm_state):
+                        if k.isdigit() and int(k) < cutoff:
+                            warm_state.pop(k, None)
+                    for k in list(staged_state):
+                        if k.isdigit() and int(k) < cutoff:
+                            staged_state.pop(k, None)
                 continue
             if remain <= 120:
                 continue  # 最后 120ms 忙等，消除睡眠粒度误差
@@ -1084,9 +1215,20 @@ def daemon_loop(cfg, dry_run=False):
                         calibrate_server_time(page["shards"][0]["client"], quick=True)
                         log(f"[预热 T-{st}s] 连接自检完成，可用 {page.get('alive_count')} 条，"
                             f"时钟偏差 {_server_offset_ms}ms")
+                    # 最后一档预热时预装发射：读弹药→优先级前置→分块→线程驻留
+                    if cfg.get("staged_fire", True) and page and st == stages[-1]:
+                        ids = load_pool_ids()
+                        if ids:
+                            staged_state[key] = StagedFire(cfg, page, ids)
+                        else:
+                            log("[预装] 弹药为空，到点走常规路径", "WARN")
                 except Exception as e:
                     log(f"预热异常: {e}", "WARN")
-            # 粗睡眠：最多 0.5s 一次，临近发射时缩到 100ms 粒度
+            # 预热档工作可能耗时（校准 1.2s 等），结束后必须用新时刻重算，
+            # 否则按旧的 remain 睡眠会直接睡过 T-0
+            remain = nt - server_now_ms()
+            if remain <= 0:
+                continue  # 已到点/过点，回到循环顶进入发射分支（宽限期内）
             time.sleep(min(0.5, max(0.005, (remain - 100) / 1000)))
         except KeyboardInterrupt:
             log("守护停止")
@@ -1155,6 +1297,7 @@ def main():
         ids = []
         if args.ids:
             ids = uniq(args.ids.split(","))
+            save_pool_ids(ids, priority=ids)  # 手动指定的目标标记为优先（发射时前置）
         else:
             ids = load_pool_ids()
             if not ids and not args.dry_run:
