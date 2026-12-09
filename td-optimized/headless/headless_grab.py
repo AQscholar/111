@@ -184,10 +184,10 @@ def calibrate_server_time(client, quick=False):
         log("校准失败，使用本地时间", "WARN")
 
 def target_timestamp(time_str):
-    h, m, s = (int(x) for x in time_str.split(":"))
+    h, m, s = time_str.split(":")
     d = datetime.fromtimestamp(server_now_ms() / 1000)
-    d = d.replace(hour=h, minute=m, second=s, microsecond=0)
-    return int(d.timestamp() * 1000)
+    d = d.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
+    return int(d.timestamp() * 1000) + round(float(s) * 1000)  # 秒支持小数，如 11:44:59.5
 
 def next_target(cfg):
     now = server_now_ms()
