@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "同道抢单控制台·公海直连版",
+  "version": "2.1.0",
+  "description": "公海池全搜索器合并直连、双端点拉取、智能预筛、双通道齐射、后台值守、命中提醒、毫秒级定点爆发",
+  "permissions": ["storage", "alarms", "notifications"],
+  "action": {},
+  "host_permissions": [
+    "https://newcrm.tongdao.cn/*",
+    "https://crm4api.tongdao.cn/*",
+    "https://open-agent.tongdao.cn/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://newcrm.tongdao.cn/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "world": "ISOLATED",
+      "all_frames": false
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["injected.js"],
+      "matches": ["https://newcrm.tongdao.cn/*"],
+      "use_dynamic_url": true
+    }
+  ],
+  "minimum_chrome_version": "100",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  }
+}

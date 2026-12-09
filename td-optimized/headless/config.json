@@ -1,0 +1,20 @@
+{
+  "token": "",
+  "employee_id": "110003290",
+  "skill_name": "抢单自动锁客",
+  "crm_base": "https://newcrm.tongdao.cn",
+  "target_times": ["11:44:57", "11:59:57", "12:59:57"],
+  "search_tag": "",
+  "pool_url": "",
+  "pool_pages": 60,
+  "page_concurrency": 6,
+  "page_chunk": 60,
+  "page_retry": 2,
+  "burst": false,
+  "fire_channel": "page",
+  "token_chunk": 400,
+  "pre_warm_seconds": 60,
+  "verify_wait_seconds": 3,
+  "wecom_webhook": "",
+  "notify_hit_only": true
+}

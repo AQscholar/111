@@ -1,0 +1,9 @@
+# 同道抢单·无头浏览器版依赖（国内环境请用清华镜像安装）
+# pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
+#
+# playwright 首次使用需安装浏览器：
+#   python -m playwright install chromium
+# 或复用本机 Chrome（脚本自动回退 channel="chrome" 场景可自行扩展）
+
+playwright>=1.40
+httpx>=0.24
