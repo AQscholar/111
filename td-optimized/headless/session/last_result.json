@@ -1,8 +1,10 @@
 {
-  "time": "2026-12-09 11:08:59",
+  "time": "2026-12-09 11:17:51",
   "window": "manual",
-  "target": 8,
-  "page_success": 2,
-  "confirmed": 2,
+  "target": 3,
+  "ownerless": 3,
+  "token_grabbed": 2,
+  "page_success": 1,
+  "confirmed": 3,
   "dry_run": true
 }

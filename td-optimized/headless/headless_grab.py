@@ -30,6 +30,7 @@
 import argparse
 import json
 import os
+import queue
 import random
 import sys
 import threading
@@ -105,6 +106,9 @@ DEFAULTS = {
     "page_chunk": 60,                  # 页面通道单请求 ID 数（≤60）
     "page_retry": 2,                   # 页面通道重试次数
     "burst": False,                    # 页面通道爆发模式（0 延迟重试 + 4s 超时）
+    "shard_count": 0,                 # 独立长连接分片数（0=与 page_concurrency 相同）
+    "http2": True,                    # 尝试 HTTP/2 多路复用（服务端不支持自动回落）
+    "warm_stages": [60, 30, 10, 2],   # 多档预热：建连接后各档自检/补连接/重校时
     "fire_channel": "page",            # 发射通道：page=仅页面直连(默认) / token=仅Token / both=双通道
     "token_chunk": 400,                # Token 通道单次导入 ID 数（≤400）
     "pre_warm_seconds": 60,            # 到点前预热提前量
@@ -638,64 +642,107 @@ def page_query_result(client, cfg, xsrf, ids, lock_key, req_time):
         return sum(1 for it in lst if it.get("lockResult"))
     return 0
 
-def fire_page_channel(client, cfg, xsrf, ids, referer):
-    """页面通道爆发：分块 + 并发 + 重试。返回 {success, submitted, errors, processing}"""
+def fire_page_channel(shards, cfg, xsrf, ids, referer):
+    """页面通道爆发：多连接分片 + 分块并发 + 重试。
+
+    shards: [{"client":..,"alive":True}, ...]（多连接分片）；也兼容传单个 client。
+    返回 {success, submitted, errors, processing, first_ms, total_ms}
+    """
     ids = uniq(ids)
     if not ids or not xsrf:
-        return {"success": 0, "submitted": 0, "errors": 0, "processing": [], "skip": not bool(xsrf)}
+        return {"success": 0, "submitted": 0, "errors": 0, "processing": [], "skip": not bool(xsrf),
+                "first_ms": 0, "total_ms": 0}
+    if not isinstance(shards, list):
+        shards = [{"client": shards, "alive": True}]
     chunks = chunk(ids, cfg["page_chunk"])
-    log(f"[页面通道] {len(ids)} 个目标，分 {len(chunks)} 块，并发 {cfg['page_concurrency']}，重试 {cfg['page_retry']}")
+    # 并发上限 = 连接数（每个线程独占一条已预热连接）
+    conc = max(1, min(cfg["page_concurrency"], len(shards)))
+    log(f"[页面通道] {len(ids)} 个目标，分 {len(chunks)} 块，并发 {conc}（连接 {len(shards)} 条），重试 {cfg['page_retry']}")
     success = submitted = errors = 0
-    sem = threading.Semaphore(cfg["page_concurrency"])
+    sem = threading.Semaphore(conc)
     cnt_lock = threading.Lock()
     results = [None] * len(chunks)
     processing_chunks = []  # 异步处理中的块，供发射后二次复核
+    shard_q = queue.Queue()
+    for s in shards:
+        shard_q.put(s)
+    lat = [None] * len(chunks)
+    t_start = time.time()
 
     def work(ci, ids_chunk):
         nonlocal success, submitted, errors
+        shard = shard_q.get()
+        client = shard["client"]
         with sem:
-            for attempt in range(cfg["page_retry"] + 1):
-                r = page_lock_batch(client, cfg, xsrf, ids_chunk, referer)
-                if r.get("ok"):
-                    if r.get("processing"):
-                        got = page_query_result(client, cfg, xsrf, r["ids"], r["lockKey"], r["reqTime"])
-                        if cfg["burst"]:
-                            time.sleep(0.2)
-                            got = max(got, page_query_result(client, cfg, xsrf, r["ids"], r["lockKey"], r["reqTime"]))
+            try:
+                for attempt in range(cfg["page_retry"] + 1):
+                    r = page_lock_batch(client, cfg, xsrf, ids_chunk, referer)
+                    if r.get("ok"):
+                        if r.get("processing"):
+                            got = page_query_result(client, cfg, xsrf, r["ids"], r["lockKey"], r["reqTime"])
+                            if cfg["burst"]:
+                                time.sleep(0.2)
+                                got = max(got, page_query_result(client, cfg, xsrf, r["ids"], r["lockKey"], r["reqTime"]))
+                            with cnt_lock:
+                                success += got
+                                submitted += len(ids_chunk)
+                                processing_chunks.append({"ids": r["ids"], "lockKey": r["lockKey"],
+                                                          "reqTime": r["reqTime"], "got": got})
+                        else:
+                            with cnt_lock:
+                                success += r.get("success", 0)
+                                submitted += len(ids_chunk)
+                        results[ci] = r
+                        lat[ci] = (time.time() - t_start) * 1000
+                        return
+                    err = r.get("error", "未知错误")
+                    if not r.get("retryable") or attempt >= cfg["page_retry"]:
                         with cnt_lock:
-                            success += got
-                            submitted += len(ids_chunk)
-                            processing_chunks.append({"ids": r["ids"], "lockKey": r["lockKey"],
-                                                      "reqTime": r["reqTime"], "got": got})
-                    else:
-                        with cnt_lock:
-                            success += r.get("success", 0)
-                            submitted += len(ids_chunk)
-                    results[ci] = r
-                    return
-                err = r.get("error", "未知错误")
-                if not r.get("retryable") or attempt >= cfg["page_retry"]:
-                    with cnt_lock:
-                        errors += 1
-                    log(f"[页面通道] 块#{ci + 1} 失败: {err}", "WARN")
-                    results[ci] = {"error": err}
-                    return
-                delay = 0 if cfg["burst"] else (0.05 + random.random() * 0.05)
-                if delay:
-                    time.sleep(delay)
+                            errors += 1
+                        log(f"[页面通道] 块#{ci + 1} 失败: {err}", "WARN")
+                        results[ci] = {"error": err}
+                        lat[ci] = (time.time() - t_start) * 1000
+                        return
+                    delay = 0 if cfg["burst"] else (0.05 + random.random() * 0.05)
+                    if delay:
+                        time.sleep(delay)
+            finally:
+                shard_q.put(shard)  # 归还分片，块数多于连接数时不会互相等待
 
     threads = [threading.Thread(target=work, args=(i, c)) for i, c in enumerate(chunks)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    return {"success": success, "submitted": submitted, "errors": errors, "processing": processing_chunks}
+    done = [x for x in lat if x is not None]
+    return {"success": success, "submitted": submitted, "errors": errors, "processing": processing_chunks,
+            "first_ms": round(min(done), 1) if done else 0, "total_ms": round((time.time() - t_start) * 1000, 1)}
 
-def prepare_page_channel(cfg):
-    """发射前准备页面通道：加载登录态 → 建连接 → 预热（完成 TCP+TLS 握手）。
+def make_shard_client(cfg, cookies=None, use_http2=True):
+    """建一个"绑定单条长连接"的客户端：max_connections=1，保证该连接预热后一直复用"""
+    httpx = _import_httpx()
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
+    }
+    if cookies:
+        headers["Cookie"] = cookies
+    limits = httpx.Limits(max_connections=1, max_keepalive_connections=1, keepalive_expiry=300)
+    try:
+        return httpx.Client(headers=headers, timeout=10.0, follow_redirects=False,
+                            limits=limits, http2=use_http2)
+    except Exception:
+        # 未安装 h2 时回退 HTTP/1.1
+        return httpx.Client(headers=headers, timeout=10.0, follow_redirects=False,
+                            limits=limits, http2=False)
 
-    返回 {"client","xsrf","cookie_str"}；失败返回 None（已打日志）。
-    连接建立后保持复用，发射时零握手开销。
+def prepare_page_channel(cfg, shard_count=None):
+    """建立并预热 N 条独立长连接（每分片一条，握手全部提前完成）。
+
+    相比单连接版本：并发线程各自独占一条已握手连接，发射瞬间没有任何
+    TCP/TLS 握手和连接池排队开销。
+    返回 {"shards","xsrf","cookie_str"}；失败返回 None。
     """
     sp = storage_path()
     if not Path(sp).exists():
@@ -713,13 +760,56 @@ def prepare_page_channel(cfg):
     if not xsrf:
         log("[页面通道] 未找到 XSRF cookie，请重新 --login", "ERROR")
         return None
-    client = make_client(cfg, cookies=cookie_str)
-    # 预热：一次 HEAD 完成连接建立，发射时直接复用
-    try:
-        client.head(LOCK_URL, headers={"x-xsrf-token": xsrf}, follow_redirects=False, timeout=5)
-    except Exception as e:
-        log(f"[页面通道] 预热请求失败（连接仍尝试复用）: {e}", "WARN")
-    return {"client": client, "xsrf": xsrf, "cookie_str": cookie_str}
+
+    n = int(shard_count or cfg.get("shard_count") or 0) or cfg["page_concurrency"]
+    n = max(1, n)
+    if n < cfg["page_concurrency"]:
+        log(f"[页面通道] 分片数 {n} < 并发 {cfg['page_concurrency']}，实际并发受连接数限制", "WARN")
+    use_http2 = bool(cfg.get("http2", True))
+    shards, alive_cnt, total_ms = [], 0, 0.0
+    for i in range(n):
+        client = make_shard_client(cfg, cookie_str, use_http2)
+        info = {"client": client, "idx": i, "alive": False, "http_version": None, "warm_ms": 0}
+        t0 = time.time()
+        try:
+            r = client.head(LOCK_URL, headers={"x-xsrf-token": xsrf}, follow_redirects=False, timeout=5)
+            info["alive"] = r.status_code < 500
+            info["http_version"] = getattr(r, "http_version", None)
+        except Exception as e:
+            log(f"[分片 {i+1}] 预热失败: {e}", "WARN")
+        info["warm_ms"] = round((time.time() - t0) * 1000, 1)
+        total_ms += info["warm_ms"]
+        alive_cnt += 1 if info["alive"] else 0
+        shards.append(info)
+    proto = next((s["http_version"] for s in shards if s.get("http_version")), "未知")
+    log(f"[页面通道] 建立 {len(shards)} 条独立长连接（{proto}），可用 {alive_cnt}，握手总耗时 {total_ms:.0f}ms")
+    return {"shards": shards, "xsrf": xsrf, "cookie_str": cookie_str, "created": time.time()}
+
+def refresh_shards(page, cfg):
+    """多档预热：检查每条连接是否还活着，失效的当场重建"""
+    if not page:
+        return page
+    rebuilt = 0
+    for s in page["shards"]:
+        try:
+            r = s["client"].head(LOCK_URL, headers={"x-xsrf-token": page["xsrf"]},
+                                 follow_redirects=False, timeout=5)
+            s["alive"] = r.status_code < 500
+            s["http_version"] = getattr(r, "http_version", s.get("http_version"))
+        except Exception:
+            s["alive"] = False
+        if not s["alive"]:
+            try:
+                s["client"].close()
+            except Exception:
+                pass
+            s["client"] = make_shard_client(cfg, page["cookie_str"], bool(cfg.get("http2", True)))
+            s["alive"] = True
+            rebuilt += 1
+    if rebuilt:
+        log(f"[预热] 重建 {rebuilt} 条失效连接")
+    page["alive_count"] = sum(1 for s in page["shards"] if s["alive"])
+    return page
 
 def verify_page_channel(client, cfg, xsrf, processing_chunks):
     """发射后复核：对"处理中"的块重新查询锁定结果，返回新增确认数"""
@@ -799,10 +889,10 @@ def run_once_page(cfg, ids, dry_run=False, window_key="manual", source="手动",
         return None
 
     t_fire = time.time()
-    page_result = fire_page_channel(page["client"], cfg, page["xsrf"], ids, cfg["crm_base"] + "/")
-    elapsed = (time.time() - t_fire) * 1000
+    page_result = fire_page_channel(page["shards"], cfg, page["xsrf"], ids, cfg["crm_base"] + "/")
     log(f"[页面直连] 提交 {page_result['submitted']}，成功 {page_result['success']}，"
-        f"失败块 {page_result['errors']}，处理中 {len(page_result['processing'])} 块（耗时 {elapsed:.0f}ms）")
+        f"失败块 {page_result['errors']}，处理中 {len(page_result['processing'])} 块"
+        f"（首发响应 {page_result.get('first_ms', 0)}ms，全部完成 {page_result.get('total_ms', 0)}ms）")
 
     confirmed = page_result["success"]
     if page_result["processing"]:
@@ -953,8 +1043,8 @@ def daemon_loop(cfg, dry_run=False):
             except RuntimeError as e:
                 log(f"[Token通道] {e}", "ERROR")
     fired = {}
-    warmed = set()
-    warm_state = {}  # 窗口 -> 预热好的页面通道 {"client","xsrf",...}
+    warm_state = {}   # 窗口 -> 预热好的页面通道 {"shards","xsrf",...}
+    stages_done = {}  # 窗口 -> 已完成的预热档位
     while True:
         try:
             nt = next_target(cfg)
@@ -971,18 +1061,31 @@ def daemon_loop(cfg, dry_run=False):
                 continue
             if remain <= 120:
                 continue  # 最后 120ms 忙等，消除睡眠粒度误差
-            # 预热窗口：校准时钟 + 建好并预热发射连接（每窗口只做一次）
-            if remain < cfg["pre_warm_seconds"] * 1000 and key not in warmed:
-                warmed.add(key)
-                log(f"预热窗口：距发射 {int(remain / 1000)}s，校准时钟并预热连接...")
-                if not dry_run:
-                    try:
+            # 多档预热：T-60 建连接，之后每档自检+补连接+重校时
+            stages = sorted((cfg.get("warm_stages") or [cfg["pre_warm_seconds"]]), reverse=True)
+            done_stages = stages_done.setdefault(key, set())
+            for st in stages:
+                if st in done_stages or remain > st * 1000:
+                    continue
+                done_stages.add(st)
+                if dry_run:
+                    continue
+                try:
+                    page = warm_state.get(key)
+                    if page is None:
                         page = prepare_page_channel(cfg)
                         if page:
-                            calibrate_server_time(page["client"], quick=True)
                             warm_state[key] = page
-                    except Exception as e:
-                        log(f"预热异常: {e}", "WARN")
+                            calibrate_server_time(page["shards"][0]["client"], quick=True)
+                            log(f"[预热 T-{st}s] 已建立 {len(page['shards'])} 条长连接，协议 "
+                                f"{next((s.get('http_version') for s in page['shards'] if s.get('http_version')), '未知')}")
+                    else:
+                        page = refresh_shards(page, cfg)
+                        calibrate_server_time(page["shards"][0]["client"], quick=True)
+                        log(f"[预热 T-{st}s] 连接自检完成，可用 {page.get('alive_count')} 条，"
+                            f"时钟偏差 {_server_offset_ms}ms")
+                except Exception as e:
+                    log(f"预热异常: {e}", "WARN")
             # 粗睡眠：最多 0.5s 一次，临近发射时缩到 100ms 粒度
             time.sleep(min(0.5, max(0.005, (remain - 100) / 1000)))
         except KeyboardInterrupt:

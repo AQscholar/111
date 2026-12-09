@@ -3,7 +3,11 @@
   "employee_id": "110003290",
   "skill_name": "抢单自动锁客",
   "crm_base": "https://newcrm.tongdao.cn",
-  "target_times": ["11:44:59", "11:59:59", "12:59:59"],
+  "target_times": [
+    "11:44:59",
+    "11:59:59",
+    "12:59:59"
+  ],
   "search_tag": "",
   "pool_url": "",
   "pool_pages": 60,
@@ -16,5 +20,13 @@
   "pre_warm_seconds": 60,
   "verify_wait_seconds": 3,
   "wecom_webhook": "",
-  "notify_hit_only": true
+  "notify_hit_only": true,
+  "shard_count": 0,
+  "http2": true,
+  "warm_stages": [
+    60,
+    30,
+    10,
+    2
+  ]
 }
